@@ -5,8 +5,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.recbolt.screenrecorder.BuildConfig
 import com.recbolt.screenrecorder.data.model.SettingsData
 import com.recbolt.screenrecorder.data.repository.SettingsRepository
+import com.recbolt.screenrecorder.update.UpdateCheckResult
+import com.recbolt.screenrecorder.update.UpdateChecker
 import com.recbolt.screenrecorder.util.CodecUtils
 import com.recbolt.screenrecorder.util.DisplayUtils
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,28 +29,22 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         initialValue = SettingsData()
     )
 
-    // State to inform the UI if HEVC is supported on this device.
     private val _isHevcSupported = MutableStateFlow(false)
     val isHevcSupported = _isHevcSupported.asStateFlow()
 
-    // State to hold the dynamic list of supported frame rates.
     private val _supportedFrameRates = MutableStateFlow<List<Int>>(emptyList())
     val supportedFrameRates = _supportedFrameRates.asStateFlow()
 
-    // State to determine if we should show a high FPS warning.
     private val _showHighFpsWarning = MutableStateFlow(false)
     val showHighFpsWarning = _showHighFpsWarning.asStateFlow()
 
-    init {
-        // Check for HEVC support once when the ViewModel is created.
-        _isHevcSupported.value = CodecUtils.isHevcSupported()
+    private val _updateState = MutableStateFlow<UpdateCheckResult>(UpdateCheckResult.Idle)
+    val updateState = _updateState.asStateFlow()
 
-        // Get the supported frame rates once when the ViewModel is created.
+    init {
+        _isHevcSupported.value = CodecUtils.isHevcSupported()
         val supportedRates = DisplayUtils.getSupportedFrameRates(application)
         _supportedFrameRates.value = supportedRates
-
-        // Check if any supported rate is higher than 60.
-        // The warning will be shown if 90 or 120 FPS options are present.
         _showHighFpsWarning.value = supportedRates.any { it > 60 }
     }
 
@@ -82,17 +79,59 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     fun updateBubbleStyle(style: String) {
         viewModelScope.launch { settingsRepository.updateBubbleStyle(style) }
     }
+
     fun updateBubbleBackgroundOpacity(opacity: Float) {
         viewModelScope.launch { settingsRepository.updateBubbleBackgroundOpacity(opacity) }
     }
 
-    // ADDED
     fun updateBubbleOverallOpacity(opacity: Float) {
         viewModelScope.launch { settingsRepository.updateBubbleOverallOpacity(opacity) }
     }
+
+    fun updateCallGameModeEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.updateCallGameModeEnabled(enabled) }
+    }
+
+    fun updateMicAudioSource(sourceId: String) {
+        viewModelScope.launch { settingsRepository.updateMicAudioSource(sourceId) }
+    }
+
+    fun updateAudioChannelCount(channels: Int) {
+        viewModelScope.launch { settingsRepository.updateAudioChannelCount(channels) }
+    }
+
+    fun updateAudioSampleRate(sampleRate: Int) {
+        viewModelScope.launch { settingsRepository.updateAudioSampleRate(sampleRate) }
+    }
+
+    fun updateSeparateAudioTracks(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.updateSeparateAudioTracks(enabled) }
+    }
+
+    fun updateKeepRawAudioFallback(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.updateKeepRawAudioFallback(enabled) }
+    }
+
+    fun updateAudioSpeedPreset(factor: Float) {
+        viewModelScope.launch { settingsRepository.updateAudioSpeedPreset(factor) }
+    }
+
+    fun updateUpdateEndpointUrl(url: String) {
+        viewModelScope.launch { settingsRepository.updateUpdateEndpointUrl(url) }
+    }
+
+    fun checkForUpdates(endpointUrl: String) {
+        viewModelScope.launch {
+            settingsRepository.updateUpdateEndpointUrl(endpointUrl)
+            _updateState.value = UpdateCheckResult.Checking
+            _updateState.value = UpdateChecker.checkForUpdate(
+                endpointUrl = endpointUrl,
+                currentVersion = BuildConfig.VERSION_NAME
+            )
+        }
+    }
 }
 
-// The factory remains unchanged but is included for completeness.
 class SettingsViewModelFactory(private val application: Application) : ViewModelProvider.Factory {
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
         if (modelClass.isAssignableFrom(SettingsViewModel::class.java)) {

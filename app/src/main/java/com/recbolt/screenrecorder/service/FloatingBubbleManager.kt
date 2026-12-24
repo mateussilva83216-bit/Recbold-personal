@@ -9,7 +9,6 @@ import android.view.Gravity
 import android.view.WindowManager
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.lifecycle.Lifecycle
@@ -94,7 +93,7 @@ class FloatingBubbleManager(private val service: RecordingService) {
                             },
                             onAction = { sendServiceIntent(it) }
                         )
-                    } else { // "Classic" or any other value
+                    } else {
                         FloatingBubble(
                             isRecordingPaused = isPaused,
                             onDrag = { dragAmount ->
@@ -133,6 +132,10 @@ class FloatingBubbleManager(private val service: RecordingService) {
                 BubbleAction.PAUSE -> Constants.ACTION_PAUSE_RECORDING
                 BubbleAction.RESUME -> Constants.ACTION_RESUME_RECORDING
                 BubbleAction.STOP -> Constants.ACTION_STOP_RECORDING
+                BubbleAction.RESTART_AUDIO -> Constants.ACTION_RESTART_AUDIO
+                BubbleAction.CYCLE_AUDIO_SOURCE -> Constants.ACTION_CYCLE_AUDIO_SOURCE
+                BubbleAction.TOGGLE_CHANNELS -> Constants.ACTION_TOGGLE_AUDIO_CHANNELS
+                BubbleAction.TOGGLE_SAMPLE_RATE -> Constants.ACTION_TOGGLE_SAMPLE_RATE
             }
         }
         service.startService(intent)

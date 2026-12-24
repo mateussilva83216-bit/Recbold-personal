@@ -1,330 +1,483 @@
-package com.recbolt.screenrecorder.ui.settings
+package com.recbolt.screenrecorder.service
 
-import android.app.Application
+import android.Manifest
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.ContentValues
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.media.AudioManager
+import android.media.AudioRecordingConfiguration
+import android.media.MediaRecorder
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.os.IBinder
+import android.provider.MediaStore
 import android.provider.Settings
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
-import androidx.compose.material3.Switch
-import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.core.net.toUri
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
-import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.annotation.RequiresApi
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleService
+import androidx.lifecycle.lifecycleScope
+import androidx.window.layout.WindowMetricsCalculator
+import com.recbolt.screenrecorder.MainActivity
+import com.recbolt.screenrecorder.R
+import com.recbolt.screenrecorder.audio.AudioCaptureDefaults
+import com.recbolt.screenrecorder.audio.AudioDiagnostics
 import com.recbolt.screenrecorder.data.model.SettingsData
-import kotlin.math.roundToInt
+import com.recbolt.screenrecorder.data.repository.SettingsRepository
+import com.recbolt.screenrecorder.util.Constants
+import com.recbolt.screenrecorder.util.RecordingState
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import java.io.File
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun SettingsScreen(
-    onNavigateBack: () -> Unit,
-    settingsViewModel: SettingsViewModel = viewModel(factory = SettingsViewModelFactory(LocalContext.current.applicationContext as Application))
-) {
-    val settings by settingsViewModel.settings.collectAsState(initial = SettingsData())
-    val isHevcSupported by settingsViewModel.isHevcSupported.collectAsState()
-    val supportedFrameRates by settingsViewModel.supportedFrameRates.collectAsState()
-    val showHighFpsWarning by settingsViewModel.showHighFpsWarning.collectAsState()
-    val context = LocalContext.current
+/**
+ * Main foreground recording service.
+ * Note: fixed upstream file swap where SettingsScreen.kt and RecordingService.kt
+ * had swapped contents.
+ */
+class RecordingService : LifecycleService() {
 
-    val overlayPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            if (Settings.canDrawOverlays(context)) {
-                settingsViewModel.updateBubbleEnabled(true)
-            }
+    private lateinit var mediaProjectionManager: MediaProjectionManager
+    private lateinit var notificationManager: NotificationManager
+    private lateinit var audioManager: AudioManager
+    private var mediaProjection: MediaProjection? = null
+    private var screenDensity: Int = 0
+    private var displayWidth: Int = 0
+    private var displayHeight: Int = 0
+    private var videoUri: Uri? = null
+    private lateinit var settingsRepository: SettingsRepository
+    private lateinit var currentSettings: SettingsData
+    private lateinit var floatingBubbleManager: FloatingBubbleManager
+
+    private var timerJob: Job? = null
+    private var recordingEngine: RecordingEngine? = null
+    private var legacyMediaRecorder: MediaRecorder? = null
+    private var audioRecordingCallback: AudioManager.AudioRecordingCallback? = null
+
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        val label = when (focusChange) {
+            AudioManager.AUDIOFOCUS_GAIN -> "GAIN"
+            AudioManager.AUDIOFOCUS_LOSS -> "LOSS (outro app assumiu)"
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> "LOSS_TRANSIENT (chamada/mod)"
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> "LOSS_CAN_DUCK"
+            else -> "CODE_$focusChange"
         }
+        AudioDiagnostics.setAudioFocusState(label)
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("Settings") },
-                navigationIcon = { IconButton(onClick = onNavigateBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") } }
-            )
-        }
-    ) { paddingValues ->
-        LazyColumn(modifier = Modifier.padding(paddingValues).fillMaxSize()) {
-            item {
-                SettingsGroup(title = "Controls") {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        SwitchSetting(
-                            title = "Floating Control Bubble",
-                            subtitle = "Show a bubble to control recording",
-                            checked = settings.isBubbleEnabled,
-                            onCheckedChange = { isEnabled ->
-                                if (isEnabled) {
-                                    if (!Settings.canDrawOverlays(context)) {
-                                        val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, "package:${context.packageName}".toUri())
-                                        overlayPermissionLauncher.launch(intent)
-                                    } else {
-                                        settingsViewModel.updateBubbleEnabled(true)
-                                    }
-                                } else {
-                                    settingsViewModel.updateBubbleEnabled(false)
-                                }
-                            }
-                        )
-                        if (settings.isBubbleEnabled) {
-                            DropdownSetting(
-                                title = "Bubble Style",
-                                currentValue = settings.bubbleStyle,
-                                options = listOf("Classic", "Enhanced"),
-                                onValueChange = { settingsViewModel.updateBubbleStyle(it) }
-                            )
-                            SliderSetting(
-                                title = "Background Opacity",
-                                value = settings.bubbleBackgroundOpacity,
-                                onValueChange = { settingsViewModel.updateBubbleBackgroundOpacity(it) }
-                            )
-                            SliderSetting(
-                                title = "Overall Opacity",
-                                value = settings.bubbleOverallOpacity,
-                                onValueChange = { settingsViewModel.updateBubbleOverallOpacity(it) }
-                            )
-                        }
+    override fun onCreate() {
+        super.onCreate()
+        mediaProjectionManager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        notificationManager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+        settingsRepository = SettingsRepository(this)
+        floatingBubbleManager = FloatingBubbleManager(this)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        super.onStartCommand(intent, flags, startId)
+        when (intent?.action) {
+            Constants.ACTION_START_RECORDING -> {
+                val resultCode = intent.getIntExtra(Constants.EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+                val data = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Constants.EXTRA_RESULT_DATA, Intent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Constants.EXTRA_RESULT_DATA)
+                }
+
+                if (resultCode == Activity.RESULT_OK && data != null) {
+                    lifecycleScope.launch {
+                        currentSettings = settingsRepository.settingsFlow.first()
+                        startForegroundCompat()
+                        startRecording(resultCode, data)
                     }
                 }
             }
-            item {
-                SettingsGroup(title = "Video Settings") {
-                    DropdownSetting(
-                        title = "Video Codec",
-                        currentValue = settings.videoCodec,
-                        options = remember(isHevcSupported) {
-                            mutableListOf("H.264 (Default)").apply {
-                                if (isHevcSupported) {
-                                    add("H.265 (HEVC)")
-                                }
-                            }
-                        },
-                        onValueChange = { settingsViewModel.updateVideoCodec(it) }
-                    )
-                    DropdownSetting(
-                        title = "Resolution",
-                        currentValue = settings.resolution.let { if (it == "native") "Device Native" else it },
-                        options = listOf("Device Native", "1080p", "720p", "480p"),
-                        onValueChange = { selectedValue ->
-                            val valueToStore = if (selectedValue == "Device Native") "native" else selectedValue
-                            settingsViewModel.updateResolution(valueToStore)
-                        }
-                    )
-                    DropdownSetting(
-                        title = "Orientation",
-                        currentValue = settings.orientation,
-                        options = listOf("Auto", "Portrait", "Landscape"),
-                        onValueChange = { settingsViewModel.updateOrientation(it) }
-                    )
-                    DropdownSetting(
-                        title = "Frame Rate (FPS)",
-                        currentValue = "${settings.frameRate} fps",
-                        options = remember(supportedFrameRates) {
-                            supportedFrameRates.map { "$it fps" }
-                        },
-                        onValueChange = { fpsString ->
-                            val fps = fpsString.removeSuffix(" fps").toInt()
-                            settingsViewModel.updateFrameRate(fps)
-                        },
-                        subtitle = if (showHighFpsWarning && settings.frameRate > 60) {
-                            "High frame rates depend on device performance and may not always be achieved."
-                        } else {
-                            null
-                        }
-                    )
-                    DropdownSetting(
-                        title = "Bitrate",
-                        currentValue = "${settings.bitrate / 1_000_000} Mbps",
-                        options = listOf(
-                            "24 Mbps (Ultra)",
-                            "16 Mbps (Very High)",
-                            "12 Mbps (Very High)",
-                            "10 Mbps (High)",
-                            "8 Mbps (High)",
-                            "5 Mbps (Medium)",
-                            "2 Mbps (Low)"
-                        ),
-                        onValueChange = { bitrateString ->
-                            val bitrate = bitrateString.split(" ")[0].toInt() * 1_000_000
-                            settingsViewModel.updateBitrate(bitrate)
-                        }
-                    )
+            Constants.ACTION_STOP_RECORDING -> stopRecording()
+            Constants.ACTION_PAUSE_RECORDING -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) pauseRecording()
+            Constants.ACTION_RESUME_RECORDING -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) resumeRecording()
+            Constants.ACTION_RESTART_AUDIO -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    recordingEngine?.restartAudioCapture("Botão rápido (1 toque)")
+                    updateNotification()
                 }
             }
-            item {
-                SettingsGroup(title = "Audio Settings") {
-                    DropdownSetting(
-                        title = "Audio Source",
-                        currentValue = settings.audioSource,
-                        options = remember {
-                            mutableListOf("Muted", "Microphone").apply {
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                                    add("Internal Audio")
-                                }
-                            }
-                        },
-                        onValueChange = { settingsViewModel.updateAudioSource(it) },
-                        subtitle = if (settings.audioSource == "Internal Audio") {
-                            "Captures audio played by other apps. May not work for all apps."
-                        } else {
-                            null
-                        }
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun SettingsGroup(title: String, content: @Composable ColumnScope.() -> Unit) {
-    Column(modifier = Modifier.padding(vertical = 8.dp)) {
-        Text(
-            text = title,
-            color = MaterialTheme.colorScheme.primary,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-        )
-        content()
-    }
-}
-
-@Composable
-fun DropdownSetting(
-    title: String,
-    currentValue: String,
-    options: List<String>,
-    onValueChange: (String) -> Unit,
-    subtitle: String? = null
-) {
-    var expanded by remember { mutableStateOf(false) }
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { expanded = true }
-            .padding(horizontal = 16.dp, vertical = 12.dp)
-    ) {
-        Text(title, fontSize = 16.sp, fontWeight = FontWeight.Medium)
-        Text(currentValue, fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        if (subtitle != null) {
-            Text(
-                text = subtitle,
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
-                modifier = Modifier.padding(top = 4.dp)
-            )
-        }
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false }
-        ) {
-            options.forEach { option ->
-                DropdownMenuItem(
-                    text = { Text(option) },
-                    onClick = {
-                        onValueChange(option)
-                        expanded = false
+            Constants.ACTION_CYCLE_AUDIO_SOURCE -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val next = recordingEngine?.cycleMicAudioSource()
+                    if (next != null) {
+                        lifecycleScope.launch { settingsRepository.updateMicAudioSource(next.id) }
                     }
-                )
+                    updateNotification()
+                }
+            }
+            Constants.ACTION_TOGGLE_AUDIO_CHANNELS -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val next = recordingEngine?.toggleChannelCount()
+                    if (next != null) {
+                        lifecycleScope.launch { settingsRepository.updateAudioChannelCount(next) }
+                    }
+                    updateNotification()
+                }
+            }
+            Constants.ACTION_TOGGLE_SAMPLE_RATE -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val next = recordingEngine?.toggleSampleRate()
+                    if (next != null) {
+                        lifecycleScope.launch { settingsRepository.updateAudioSampleRate(next) }
+                    }
+                    updateNotification()
+                }
+            }
+        }
+        return START_STICKY
+    }
+
+    private fun startForegroundCompat() {
+        val notification = createNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            var serviceType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            val hasRecordPermission = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            val wantsAudio = currentSettings.audioSource != AudioCaptureDefaults.SOURCE_MUTED
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasRecordPermission && wantsAudio) {
+                serviceType = serviceType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+            startForeground(Constants.NOTIFICATION_ID, notification, serviceType)
+        } else {
+            startForeground(Constants.NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun startRecording(resultCode: Int, data: Intent) {
+        if (RecordingState.isRecording.value) return
+
+        val metrics = WindowMetricsCalculator.getOrCreate().computeCurrentWindowMetrics(this)
+        val nativeWidth = metrics.bounds.width()
+        val nativeHeight = metrics.bounds.height()
+        screenDensity = resources.displayMetrics.densityDpi
+
+        val dimensions = getDimensions(currentSettings.resolution, nativeWidth, nativeHeight)
+        displayWidth = dimensions.first
+        displayHeight = dimensions.second
+
+        mediaProjection = mediaProjectionManager.getMediaProjection(resultCode, data)
+        mediaProjection?.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                if (RecordingState.isRecording.value) {
+                    AudioDiagnostics.log("PROJECTION", "MediaProjection encerrada pelo sistema")
+                    stopRecording()
+                }
+            }
+        }, null)
+
+        videoUri = createVideoFile()
+        if (videoUri == null) {
+            stopRecording()
+            return
+        }
+
+        if (currentSettings.callGameModeEnabled) {
+            registerCallGameMonitors()
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val fallbackDir = File(getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: filesDir, "RecBoltFallback")
+            recordingEngine = RecordingEngine(
+                scope = lifecycleScope,
+                contentResolver = contentResolver,
+                mediaProjection = mediaProjection!!,
+                settings = currentSettings,
+                displayWidth = displayWidth,
+                displayHeight = displayHeight,
+                displayDensity = screenDensity,
+                fallbackOutputDir = fallbackDir
+            )
+            try {
+                recordingEngine?.prepare(videoUri!!)
+                recordingEngine?.start()
+            } catch (e: Exception) {
+                AudioDiagnostics.log("ERROR", "Falha ao iniciar RecordingEngine: ${e.message}")
+                e.printStackTrace()
+                stopRecording()
+                return
+            }
+        } else {
+            try {
+                setupLegacyMediaRecorder()
+            } catch (e: Exception) {
+                AudioDiagnostics.log("ERROR", "Falha ao iniciar MediaRecorder legado: ${e.message}")
+                e.printStackTrace()
+                stopRecording()
+                return
+            }
+        }
+
+        RecordingState.onStart()
+        startTimer()
+
+        if (currentSettings.isBubbleEnabled && (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this))) {
+            floatingBubbleManager.show()
+        }
+    }
+
+    private fun registerCallGameMonitors() {
+        AudioDiagnostics.log(
+            "CALL_GAME",
+            "Modo Call/Jogo ativo | mode=${RecBoltAccessibilityService.audioModeLabel(audioManager.mode)} | a11y=${AudioDiagnostics.state.value.accessibilityConnected}"
+        )
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            val callback = object : AudioManager.AudioRecordingCallback() {
+                override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>) {
+                    super.onRecordingConfigChanged(configs)
+                    AudioDiagnostics.log(
+                        "AUDIO_CFG",
+                        "RecordingConfigs ativos=${configs.size} | mode=${RecBoltAccessibilityService.audioModeLabel(audioManager.mode)}"
+                    )
+                }
+            }
+            audioRecordingCallback = callback
+            audioManager.registerAudioRecordingCallback(callback, null)
+        }
+
+        @Suppress("DEPRECATION")
+        audioManager.requestAudioFocus(
+            audioFocusListener,
+            AudioManager.STREAM_MUSIC,
+            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+        )
+    }
+
+    private fun unregisterCallGameMonitors() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            audioRecordingCallback?.let {
+                try { audioManager.unregisterAudioRecordingCallback(it) } catch (_: Exception) {}
+            }
+            audioRecordingCallback = null
+        }
+        try {
+            @Suppress("DEPRECATION")
+            audioManager.abandonAudioFocus(audioFocusListener)
+        } catch (_: Exception) {}
+    }
+
+    private fun stopRecording() {
+        if (!RecordingState.isRecording.value && mediaProjection == null) return
+        RecordingState.onStop()
+        stopTimer()
+        floatingBubbleManager.hide()
+        unregisterCallGameMonitors()
+
+        recordingEngine?.stop()
+        recordingEngine = null
+
+        try {
+            legacyMediaRecorder?.stop()
+            legacyMediaRecorder?.release()
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        legacyMediaRecorder = null
+
+        try { mediaProjection?.stop() } catch (_: Exception) {}
+        mediaProjection = null
+
+        videoUri?.let {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val contentValues = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
+                try { contentResolver.update(it, contentValues, null, null) } catch (_: Exception) {}
+            }
+        }
+        videoUri = null
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) stopForeground(STOP_FOREGROUND_REMOVE)
+        else @Suppress("DEPRECATION") stopForeground(true)
+        stopSelf()
+    }
+
+    @RequiresApi(Build.VERSION_CODES.N)
+    fun pauseRecording() {
+        AudioDiagnostics.log("SESSION", "Pausa ainda pendente no MediaMuxer; use Reiniciar Áudio para glitches")
+    }
+
+    @RequiresApi(Build.VERSION_CODES.N)
+    fun resumeRecording() {
+        // Placeholder kept compatible with upstream service actions.
+    }
+
+    @Suppress("DEPRECATION")
+    private fun setupLegacyMediaRecorder() {
+        legacyMediaRecorder = MediaRecorder().apply {
+            if (currentSettings.audioSource == AudioCaptureDefaults.SOURCE_MICROPHONE) {
+                setAudioSource(MediaRecorder.AudioSource.MIC)
+            }
+            setVideoSource(MediaRecorder.VideoSource.SURFACE)
+            setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            val pfd = contentResolver.openFileDescriptor(videoUri!!, "w")
+                ?: throw IOException("Failed to get file descriptor for legacy recorder.")
+            setOutputFile(pfd.fileDescriptor)
+            setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+            if (currentSettings.audioSource == AudioCaptureDefaults.SOURCE_MICROPHONE) {
+                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            }
+            setVideoEncodingBitRate(currentSettings.bitrate)
+            setVideoFrameRate(currentSettings.frameRate)
+            setVideoSize(displayWidth, displayHeight)
+            prepare()
+        }
+        mediaProjection?.createVirtualDisplay(
+            "Legacy-VD",
+            displayWidth,
+            displayHeight,
+            screenDensity,
+            0,
+            legacyMediaRecorder!!.surface,
+            null,
+            null
+        )
+        legacyMediaRecorder!!.start()
+    }
+
+    private fun startTimer() {
+        timerJob?.cancel()
+        val startTime = System.currentTimeMillis() - RecordingState.recordingTimeMillis.value
+        timerJob = lifecycleScope.launch {
+            while (true) {
+                val elapsedTime = System.currentTimeMillis() - startTime
+                RecordingState.updateTime(elapsedTime)
+                delay(1000)
             }
         }
     }
-}
 
-@Composable
-fun SwitchSetting(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) }
-            .padding(horizontal = 16.dp, vertical = 8.dp)
-    ) {
-        Text(title, fontSize = 16.sp, fontWeight = FontWeight.Medium)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = subtitle,
-                fontSize = 14.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f)
-            )
-            Switch(
-                checked = checked,
-                onCheckedChange = onCheckedChange
-            )
-        }
+    private fun stopTimer() {
+        timerJob?.cancel()
+        timerJob = null
     }
-}
 
-@Composable
-fun SliderSetting(
-    title: String,
-    value: Float,
-    onValueChange: (Float) -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp)
-    ) {
-        Row {
-            Text(
-                text = title,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier.weight(1f)
-            )
-            Text(
-                text = "${(value * 100).roundToInt()}%",
-                fontSize = 16.sp,
-                color = MaterialTheme.colorScheme.primary,
-                fontWeight = FontWeight.Medium
-            )
+    private fun getDimensions(resolution: String, nativeWidth: Int, nativeHeight: Int): Pair<Int, Int> {
+        var (baseWidth, baseHeight) = when (resolution) {
+            "1080p" -> 1920 to 1080
+            "720p" -> 1280 to 720
+            "480p" -> 854 to 480
+            else -> nativeWidth to nativeHeight
         }
-        Slider(
-            value = value,
-            onValueChange = onValueChange,
-            valueRange = 0.2f..1.0f,
-            steps = 7
+        when (currentSettings.orientation) {
+            "Auto" -> {
+                if (nativeHeight > nativeWidth) {
+                    if (baseWidth > baseHeight) {
+                        val temp = baseWidth; baseWidth = baseHeight; baseHeight = temp
+                    }
+                } else {
+                    if (baseHeight > baseWidth) {
+                        val temp = baseWidth; baseWidth = baseHeight; baseHeight = temp
+                    }
+                }
+            }
+            "Portrait" -> {
+                if (baseWidth > baseHeight) {
+                    val temp = baseWidth; baseWidth = baseHeight; baseHeight = temp
+                }
+            }
+            "Landscape" -> {
+                if (baseHeight > baseWidth) {
+                    val temp = baseWidth; baseWidth = baseHeight; baseHeight = temp
+                }
+            }
+        }
+        return (baseWidth / 2 * 2) to (baseHeight / 2 * 2)
+    }
+
+    private fun createNotification(): Notification {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) createNotificationChannel()
+        val notificationIntent = Intent(this, MainActivity::class.java)
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            0,
+            notificationIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val stopIntent = Intent(this, RecordingService::class.java).apply { action = Constants.ACTION_STOP_RECORDING }
+        val stopPendingIntent = PendingIntent.getService(
+            this,
+            0,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val restartAudioIntent = Intent(this, RecordingService::class.java).apply { action = Constants.ACTION_RESTART_AUDIO }
+        val restartAudioPendingIntent = PendingIntent.getService(
+            this,
+            3,
+            restartAudioIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val snap = AudioDiagnostics.state.value
+        val contentText = "Rota: ${snap.activeMicSource.shortLabel} | ${AudioCaptureDefaults.channelLabel(snap.channelCount)} | ${snap.sampleRate}Hz"
+
+        return NotificationCompat.Builder(this, Constants.NOTIFICATION_CHANNEL_ID)
+            .setContentTitle("RecBolt gravando${if (currentSettings.callGameModeEnabled) " • Call/Jogo" else ""}")
+            .setContentText(contentText)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentIntent(pendingIntent)
+            .setOngoing(true)
+            .addAction(R.drawable.ic_launcher_foreground, "REINICIAR ÁUDIO", restartAudioPendingIntent)
+            .addAction(R.drawable.ic_launcher_foreground, "PARAR", stopPendingIntent)
+            .build()
     }
+
+    private fun updateNotification() {
+        notificationManager.notify(Constants.NOTIFICATION_ID, createNotification())
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun createNotificationChannel() {
+        val channel = NotificationChannel(
+            Constants.NOTIFICATION_CHANNEL_ID,
+            Constants.NOTIFICATION_CHANNEL_NAME,
+            NotificationManager.IMPORTANCE_LOW
+        )
+        val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        manager.createNotificationChannel(channel)
+    }
+
+    private fun createVideoFile(): Uri? {
+        val timestamp = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(Date())
+        val fileName = "Record_$timestamp.mp4"
+        val contentValues = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/RecBolt")
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+        }
+        return contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, contentValues)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        stopRecording()
+    }
+
+    override fun onBind(intent: Intent): IBinder? = null
 }

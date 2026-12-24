@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">RecBolt Screen Recorder</string>
+    <string name="accessibility_service_label">RecBolt Modo Call/Jogo (Teste)</string>
+    <string name="accessibility_service_description">Serviço opcional de teste para registrar trocas de foco de app, janela e eventos de rota de áudio durante gravações de jogos com chamada/rádio (ex.: Brasil Roleplay). Não lê conteúdo de tela.</string>
 </resources>
