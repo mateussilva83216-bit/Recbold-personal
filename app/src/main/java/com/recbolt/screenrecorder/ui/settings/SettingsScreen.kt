@@ -72,6 +72,7 @@ import com.recbolt.screenrecorder.data.model.RecordingDurationLimit
 import com.recbolt.screenrecorder.data.model.RecordingSizeLimit
 import com.recbolt.screenrecorder.data.model.SettingsData
 import com.recbolt.screenrecorder.data.model.StorageLocationMode
+import com.recbolt.screenrecorder.data.model.VideoEngineMode
 import com.recbolt.screenrecorder.data.model.VideoQualityProfile
 import com.recbolt.screenrecorder.service.RecBoltAccessibilityService
 import com.recbolt.screenrecorder.storage.StorageLocationHelper
@@ -131,6 +132,7 @@ fun SettingsScreen(
         }
     }
 
+    val activeEngine = VideoEngineMode.fromId(settings.videoEngineMode)
     val activeProfile = VideoQualityProfile.fromId(settings.qualityProfileId)
     val isHevcActive = settings.videoCodec.contains("H.265", ignoreCase = true) ||
         settings.videoCodec.contains("HEVC", ignoreCase = true)
@@ -153,6 +155,38 @@ fun SettingsScreen(
         }
     ) { paddingValues ->
         LazyColumn(modifier = Modifier.padding(paddingValues).fillMaxSize()) {
+            // === MOTOR DE GRAVAÇÃO DE TELA ===
+            item {
+                SettingsGroup(title = "Motor de Gravação de Tela") {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            VideoEngineMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = activeEngine == mode,
+                                    onClick = { settingsViewModel.updateVideoEngineMode(mode) },
+                                    label = { Text(mode.shortLabel) }
+                                )
+                            }
+                        }
+                        Text(
+                            text = activeEngine.label,
+                            fontWeight = FontWeight.Bold,
+                            color = SoftLavender,
+                            fontSize = 14.sp
+                        )
+                        Text(
+                            text = activeEngine.description,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                HorizontalDivider()
+            }
+
             // === PERFIS DE QUALIDADE / BATERIA (INCLUI NATIVA!) ===
             item {
                 SettingsGroup(title = "Qualidade & Economia (Bateria + Memória)") {

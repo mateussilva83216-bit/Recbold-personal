@@ -24,6 +24,11 @@ data class AudioTelemetrySnapshot(
     val underrunCount: Int = 0,
     val overrunCount: Int = 0,
     val droppedFrameCount: Int = 0,
+    val videoFramesWritten: Long = 0L,
+    val activeVideoResolutionLabel: String = "-",
+    val activeVideoEngineLabel: String = "Compatível (MediaRecorder)",
+    val lastSavedVideoStatus: String? = null,
+    val lastSavedHasVideo: Boolean? = null,
     val restartCount: Int = 0,
     val isRestartingAudio: Boolean = false,
     val rawFallbackPath: String? = null,
@@ -62,6 +67,7 @@ object AudioDiagnostics {
                 underrunCount = 0,
                 overrunCount = 0,
                 droppedFrameCount = 0,
+                videoFramesWritten = 0L,
                 restartCount = 0,
                 isRestartingAudio = false,
                 rawFallbackPath = null,
@@ -72,6 +78,30 @@ object AudioDiagnostics {
             "SESSION",
             "Iniciado: $captureMode | src=${micSource.id} | ${AudioCaptureDefaults.channelLabel(channelCount)} | ${sampleRate}Hz | vel=${speedPreset.label}"
         )
+    }
+
+    fun updateVideoStatus(
+        engineLabel: String? = null,
+        resolutionLabel: String? = null,
+        framesWritten: Long? = null
+    ) {
+        _state.update { current ->
+            current.copy(
+                activeVideoEngineLabel = engineLabel ?: current.activeVideoEngineLabel,
+                activeVideoResolutionLabel = resolutionLabel ?: current.activeVideoResolutionLabel,
+                videoFramesWritten = framesWritten ?: current.videoFramesWritten
+            )
+        }
+    }
+
+    fun setLastSavedVideoStatus(hasVideo: Boolean, statusMessage: String) {
+        _state.update {
+            it.copy(
+                lastSavedHasVideo = hasVideo,
+                lastSavedVideoStatus = statusMessage
+            )
+        }
+        log(if (hasVideo) "VIDEO_OK" else "VIDEO_WARN", statusMessage)
     }
 
     fun updateActiveConfig(

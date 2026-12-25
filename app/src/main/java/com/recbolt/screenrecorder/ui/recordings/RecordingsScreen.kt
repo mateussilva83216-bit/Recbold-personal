@@ -116,6 +116,7 @@ fun RecordingsScreen(
 
     var showDialogFor by remember { mutableStateOf<VideoFile?>(null) }
     var dialogType by remember { mutableStateOf<DialogType?>(null) }
+    var videoToPlay by remember { mutableStateOf<VideoFile?>(null) }
 
     val activityLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -203,7 +204,7 @@ fun RecordingsScreen(
                             VideoListItem(
                                 video = video,
                                 imageLoader = videoImageLoader,
-                                onPlay = { activityLauncher.launch(recordingsViewModel.getPlayIntent(video.uri)) },
+                                onPlay = { videoToPlay = video },
                                 onShare = {
                                     activityLauncher.launch(
                                         Intent.createChooser(recordingsViewModel.getShareIntent(video.uri), "Compartilhar vídeo")
@@ -326,6 +327,20 @@ fun RecordingsScreen(
             onSave = { title, _, note ->
                 LiveMemoryStore.renameMemory(context, editing.id, title, note)
                 memoryToEdit = null
+            }
+        )
+    }
+    videoToPlay?.let { playing ->
+        VideoPlayerDialog(
+            video = playing,
+            onDismiss = { videoToPlay = null },
+            onOpenExternal = {
+                activityLauncher.launch(recordingsViewModel.getPlayIntent(playing.uri))
+            },
+            onShare = {
+                activityLauncher.launch(
+                    Intent.createChooser(recordingsViewModel.getShareIntent(playing.uri), "Compartilhar vídeo")
+                )
             }
         )
     }
@@ -501,6 +516,12 @@ fun VideoListItem(
                     "${formatDuration(video.duration)} • ${formatSize(video.size)}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = if (video.hasVideoTrack) "${video.width}x${video.height} • VÍDEO OK" else "SÓ ÁUDIO (gravação antiga)",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (video.hasVideoTrack) SoftLavender else MaterialTheme.colorScheme.error
                 )
             }
 

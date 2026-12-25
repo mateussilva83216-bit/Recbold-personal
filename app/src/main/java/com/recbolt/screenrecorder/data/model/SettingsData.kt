@@ -6,6 +6,7 @@ import com.recbolt.screenrecorder.audio.MicAudioSourceOption
 import com.recbolt.screenrecorder.util.Constants
 
 data class SettingsData(
+    val videoEngineMode: String = VideoEngineMode.COMPAT_MEDIA_RECORDER.id,
     val qualityProfileId: String = VideoQualityProfile.BALANCED_ECO.id,
     val resolution: String = VideoQualityProfile.BALANCED_ECO.resolution,
     val frameRate: Int = VideoQualityProfile.BALANCED_ECO.frameRate,

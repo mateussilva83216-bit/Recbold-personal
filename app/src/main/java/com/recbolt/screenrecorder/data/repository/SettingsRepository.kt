@@ -17,6 +17,7 @@ import com.recbolt.screenrecorder.data.model.RecordingDurationLimit
 import com.recbolt.screenrecorder.data.model.RecordingSizeLimit
 import com.recbolt.screenrecorder.data.model.SettingsData
 import com.recbolt.screenrecorder.data.model.StorageLocationMode
+import com.recbolt.screenrecorder.data.model.VideoEngineMode
 import com.recbolt.screenrecorder.data.model.VideoQualityProfile
 import com.recbolt.screenrecorder.util.Constants
 import kotlinx.coroutines.flow.Flow
@@ -29,6 +30,7 @@ class SettingsRepository(context: Context) {
     private val dataStore = context.dataStore
 
     private object PreferencesKeys {
+        val VIDEO_ENGINE_MODE = stringPreferencesKey("video_engine_mode")
         val QUALITY_PROFILE_ID = stringPreferencesKey("quality_profile_id")
         val RESOLUTION = stringPreferencesKey("resolution")
         val FRAME_RATE = intPreferencesKey("frame_rate")
@@ -59,6 +61,8 @@ class SettingsRepository(context: Context) {
 
     val settingsFlow: Flow<SettingsData> = dataStore.data.map { preferences ->
         SettingsData(
+            videoEngineMode = preferences[PreferencesKeys.VIDEO_ENGINE_MODE]
+                ?: VideoEngineMode.COMPAT_MEDIA_RECORDER.id,
             qualityProfileId = preferences[PreferencesKeys.QUALITY_PROFILE_ID] ?: VideoQualityProfile.BALANCED_ECO.id,
             resolution = preferences[PreferencesKeys.RESOLUTION] ?: VideoQualityProfile.BALANCED_ECO.resolution,
             frameRate = preferences[PreferencesKeys.FRAME_RATE] ?: VideoQualityProfile.BALANCED_ECO.frameRate,
@@ -84,6 +88,10 @@ class SettingsRepository(context: Context) {
             audioSpeedPreset = preferences[PreferencesKeys.AUDIO_SPEED_PRESET] ?: AudioSpeedPreset.DEFAULT.factor,
             updateEndpointUrl = preferences[PreferencesKeys.UPDATE_ENDPOINT_URL] ?: Constants.DEFAULT_UPDATE_ENDPOINT_URL
         )
+    }
+
+    suspend fun updateVideoEngineMode(mode: VideoEngineMode) {
+        dataStore.edit { it[PreferencesKeys.VIDEO_ENGINE_MODE] = mode.id }
     }
 
     suspend fun applyQualityProfile(profile: VideoQualityProfile, hevcSupported: Boolean) {

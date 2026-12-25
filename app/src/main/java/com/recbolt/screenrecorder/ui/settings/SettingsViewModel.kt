@@ -9,6 +9,7 @@ import com.recbolt.screenrecorder.BuildConfig
 import com.recbolt.screenrecorder.data.model.LimitActionMode
 import com.recbolt.screenrecorder.data.model.SettingsData
 import com.recbolt.screenrecorder.data.model.StorageLocationMode
+import com.recbolt.screenrecorder.data.model.VideoEngineMode
 import com.recbolt.screenrecorder.data.model.VideoQualityProfile
 import com.recbolt.screenrecorder.data.repository.SettingsRepository
 import com.recbolt.screenrecorder.update.UpdateCheckResult
@@ -49,6 +50,10 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         val supportedRates = DisplayUtils.getSupportedFrameRates(application)
         _supportedFrameRates.value = supportedRates
         _showHighFpsWarning.value = supportedRates.any { it > 60 }
+    }
+
+    fun updateVideoEngineMode(mode: VideoEngineMode) {
+        viewModelScope.launch { settingsRepository.updateVideoEngineMode(mode) }
     }
 
     fun applyQualityProfile(profile: VideoQualityProfile) {

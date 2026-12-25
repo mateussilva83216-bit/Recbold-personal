@@ -67,6 +67,13 @@ fun ActiveRecordingControlsCard(
             }
 
             Text(
+                text = "Vídeo: ${telemetry.activeVideoEngineLabel} • ${telemetry.activeVideoResolutionLabel}" +
+                    if (telemetry.videoFramesWritten > 0L) " • ${telemetry.videoFramesWritten} frames" else "",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+
+            Text(
                 text = "Isolamento: ${telemetry.isolationStatus}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant

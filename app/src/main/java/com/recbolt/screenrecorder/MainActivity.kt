@@ -206,6 +206,7 @@ fun HomeScreen(
     val settingsRepository = remember { SettingsRepository(context) }
     val settings by settingsRepository.settingsFlow.collectAsState(initial = SettingsData())
     val memories by LiveMemoryStore.memories.collectAsState()
+    val telemetry by com.recbolt.screenrecorder.audio.AudioDiagnostics.state.collectAsState()
     val isRecording by RecordingState.isRecording.collectAsState()
     val recordingTimeMillis by RecordingState.recordingTimeMillis.collectAsState()
     val hevcSupported = remember { CodecUtils.isHevcSupported() }
@@ -469,6 +470,16 @@ fun HomeScreen(
                             fontWeight = FontWeight.Bold
                         )
                     }
+                }
+
+                telemetry.lastSavedVideoStatus?.let { status ->
+                    Text(
+                        text = if (telemetry.lastSavedHasVideo == true) "✅ $status" else "⚠️ $status",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (telemetry.lastSavedHasVideo == true) SoftLavender else ErrorRed,
+                        textAlign = TextAlign.Center
+                    )
                 }
             }
 

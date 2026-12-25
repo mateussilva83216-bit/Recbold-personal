@@ -16,6 +16,8 @@ import android.media.projection.MediaProjection
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.view.Surface
@@ -86,11 +88,16 @@ class RecordingEngine(
     private var firstVideoPtsUs: Long = -1L
     private var lastVideoPtsUs: Long = -1L
     private var lastAudioPtsUs: Long = -1L
+    @Volatile private var awaitingFirstVideoKeyFrame: Boolean = true
+    private val videoFramesWrittenCounter = AtomicLong(0L)
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     // Approximate bytes written to MP4 so RecordingService can enforce size limits.
     private val writtenBytesCounter = AtomicLong(0L)
     val estimatedBytesWritten: Long
         get() = writtenBytesCounter.get()
+    val videoFramesWritten: Long
+        get() = videoFramesWrittenCounter.get()
 
     var actualVideoWidth: Int = displayWidth
         private set
@@ -122,6 +129,8 @@ class RecordingEngine(
         firstVideoPtsUs = -1L
         lastVideoPtsUs = -1L
         lastAudioPtsUs = -1L
+        awaitingFirstVideoKeyFrame = true
+        videoFramesWrittenCounter.set(0L)
         videoTrackIndex = -1
         audioTrackIndex = -1
         muxerStarted = false
@@ -333,7 +342,7 @@ class RecordingEngine(
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                     surface,
                     null,
-                    null
+                    mainHandler
                 ) ?: throw IllegalStateException("createVirtualDisplay retornou null.")
 
                 videoEncoder = codec
@@ -341,6 +350,11 @@ class RecordingEngine(
                 virtualDisplay = vd
                 actualVideoWidth = alignedW
                 actualVideoHeight = alignedH
+                AudioDiagnostics.updateVideoStatus(
+                    engineLabel = "Avançado (MediaCodec)",
+                    resolutionLabel = "${alignedW}x${alignedH}",
+                    framesWritten = 0L
+                )
 
                 AudioDiagnostics.log(
                     "VIDEO",
@@ -565,9 +579,20 @@ class RecordingEngine(
                 } else if (index >= 0) {
                     val encodedData = encoder.getOutputBuffer(index)
                     val isConfig = (videoBufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                    val isKeyFrame = (videoBufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
                     val isEos = (videoBufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
 
                     if (!isConfig && encodedData != null && videoBufferInfo.size > 0 && muxerStarted) {
+                        if (awaitingFirstVideoKeyFrame) {
+                            if (!isKeyFrame) {
+                                encoder.releaseOutputBuffer(index, false)
+                                if (isEos) break
+                                continue
+                            }
+                            awaitingFirstVideoKeyFrame = false
+                            AudioDiagnostics.log("VIDEO", "Primeiro keyframe (I-frame) gravado no MP4!")
+                        }
+
                         encodedData.position(videoBufferInfo.offset)
                         encodedData.limit(videoBufferInfo.offset + videoBufferInfo.size)
 
@@ -586,6 +611,10 @@ class RecordingEngine(
 
                         synchronized(muxerLock) {
                             muxer?.writeSampleData(videoTrackIndex, encodedData, videoBufferInfo)
+                        }
+                        val count = videoFramesWrittenCounter.incrementAndGet()
+                        if (count == 1L || count % 30L == 0L) {
+                            AudioDiagnostics.updateVideoStatus(framesWritten = count)
                         }
                         writtenBytesCounter.addAndGet(videoBufferInfo.size.toLong())
                     }

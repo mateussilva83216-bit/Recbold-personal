@@ -171,3 +171,34 @@ enum class StorageLocationMode(
             entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: INTERNAL
     }
 }
+
+/**
+ * Recording engine selector.
+ * COMPAT_MEDIA_RECORDER uses Android's native Stagefright MediaRecorder (most reliable
+ * video+audio MP4 screen recording across Samsung/Xiaomi/Motorola devices).
+ * ADVANCED_MEDIACODEC enables Dual isolated audio, hot AudioRecord restart, and 7 speed presets.
+ */
+enum class VideoEngineMode(
+    val id: String,
+    val label: String,
+    val shortLabel: String,
+    val description: String
+) {
+    COMPAT_MEDIA_RECORDER(
+        id = "compat_mediarecorder",
+        label = "Compatível — Tela Garantida (Recomendado)",
+        shortLabel = "Compatível",
+        description = "Usa o MediaRecorder nativo do Android (H.264/MP4 + AUTO_MIRROR). Ideal para garantir vídeo real em qualquer celular."
+    ),
+    ADVANCED_MEDIACODEC(
+        id = "advanced_mediacodec",
+        label = "Avançado — Dual Áudio / Anti-Bug",
+        shortLabel = "Avançado",
+        description = "Usa MediaCodec + MediaMuxer com áudio interno/dual isolado, reinício em 1 toque e 7 presets de velocidade."
+    );
+
+    companion object {
+        fun fromId(id: String): VideoEngineMode =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: COMPAT_MEDIA_RECORDER
+    }
+}
