@@ -136,6 +136,7 @@ class FloatingBubbleManager(private val service: RecordingService) {
                 BubbleAction.CYCLE_AUDIO_SOURCE -> Constants.ACTION_CYCLE_AUDIO_SOURCE
                 BubbleAction.TOGGLE_CHANNELS -> Constants.ACTION_TOGGLE_AUDIO_CHANNELS
                 BubbleAction.TOGGLE_SAMPLE_RATE -> Constants.ACTION_TOGGLE_SAMPLE_RATE
+                BubbleAction.SAVE_MEMORY -> Constants.ACTION_SAVE_MEMORY
             }
         }
         service.startService(intent)

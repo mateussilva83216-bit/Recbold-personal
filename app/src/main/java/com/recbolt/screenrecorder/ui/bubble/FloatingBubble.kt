@@ -139,6 +139,10 @@ fun FloatingBubble(
                         text = if (telemetry.sampleRate == 48000) "48k" else "44.1k",
                         onClick = { onAction(BubbleAction.TOGGLE_SAMPLE_RATE) }
                     )
+                    OverlayChip(
+                        text = "Mem+",
+                        onClick = { onAction(BubbleAction.SAVE_MEMORY) }
+                    )
                 }
 
                 Text(

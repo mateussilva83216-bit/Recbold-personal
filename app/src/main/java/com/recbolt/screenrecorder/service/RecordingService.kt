@@ -10,6 +10,7 @@ import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.hardware.display.DisplayManager
 import android.media.AudioManager
 import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
@@ -17,8 +18,9 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.provider.MediaStore
 import android.provider.Settings
 import androidx.annotation.RequiresApi
@@ -26,30 +28,26 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
-import androidx.window.layout.WindowMetricsCalculator
 import com.recbolt.screenrecorder.MainActivity
 import com.recbolt.screenrecorder.R
 import com.recbolt.screenrecorder.audio.AudioCaptureDefaults
 import com.recbolt.screenrecorder.audio.AudioDiagnostics
+import com.recbolt.screenrecorder.data.model.LimitActionMode
 import com.recbolt.screenrecorder.data.model.SettingsData
+import com.recbolt.screenrecorder.data.model.StorageLocationMode
 import com.recbolt.screenrecorder.data.repository.SettingsRepository
+import com.recbolt.screenrecorder.memories.LiveMemoryStore
+import com.recbolt.screenrecorder.storage.OutputVideoTarget
+import com.recbolt.screenrecorder.storage.StorageLocationHelper
 import com.recbolt.screenrecorder.util.Constants
+import com.recbolt.screenrecorder.util.DisplayUtils
 import com.recbolt.screenrecorder.util.RecordingState
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import java.io.File
 import java.io.IOException
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
-/**
- * Main foreground recording service.
- * Note: fixed upstream file swap where SettingsScreen.kt and RecordingService.kt
- * had swapped contents.
- */
 class RecordingService : LifecycleService() {
 
     private lateinit var mediaProjectionManager: MediaProjectionManager
@@ -59,7 +57,7 @@ class RecordingService : LifecycleService() {
     private var screenDensity: Int = 0
     private var displayWidth: Int = 0
     private var displayHeight: Int = 0
-    private var videoUri: Uri? = null
+    private var currentOutputTarget: OutputVideoTarget? = null
     private lateinit var settingsRepository: SettingsRepository
     private lateinit var currentSettings: SettingsData
     private lateinit var floatingBubbleManager: FloatingBubbleManager
@@ -68,6 +66,7 @@ class RecordingService : LifecycleService() {
     private var recordingEngine: RecordingEngine? = null
     private var legacyMediaRecorder: MediaRecorder? = null
     private var audioRecordingCallback: AudioManager.AudioRecordingCallback? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         val label = when (focusChange) {
@@ -87,6 +86,7 @@ class RecordingService : LifecycleService() {
         audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
         settingsRepository = SettingsRepository(this)
         floatingBubbleManager = FloatingBubbleManager(this)
+        LiveMemoryStore.ensureLoaded(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -121,29 +121,36 @@ class RecordingService : LifecycleService() {
             Constants.ACTION_CYCLE_AUDIO_SOURCE -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val next = recordingEngine?.cycleMicAudioSource()
-                    if (next != null) {
-                        lifecycleScope.launch { settingsRepository.updateMicAudioSource(next.id) }
-                    }
+                    if (next != null) lifecycleScope.launch { settingsRepository.updateMicAudioSource(next.id) }
                     updateNotification()
                 }
             }
             Constants.ACTION_TOGGLE_AUDIO_CHANNELS -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val next = recordingEngine?.toggleChannelCount()
-                    if (next != null) {
-                        lifecycleScope.launch { settingsRepository.updateAudioChannelCount(next) }
-                    }
+                    if (next != null) lifecycleScope.launch { settingsRepository.updateAudioChannelCount(next) }
                     updateNotification()
                 }
             }
             Constants.ACTION_TOGGLE_SAMPLE_RATE -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val next = recordingEngine?.toggleSampleRate()
-                    if (next != null) {
-                        lifecycleScope.launch { settingsRepository.updateAudioSampleRate(next) }
-                    }
+                    if (next != null) lifecycleScope.launch { settingsRepository.updateAudioSampleRate(next) }
                     updateNotification()
                 }
+            }
+            Constants.ACTION_SAVE_MEMORY -> {
+                val timestamp = if (RecordingState.isRecording.value) RecordingState.recordingTimeMillis.value else null
+                val linkedUri = currentOutputTarget?.uri?.toString()
+                LiveMemoryStore.addMemory(
+                    context = this,
+                    title = "",
+                    platform = "Overlay / Live",
+                    note = if (timestamp != null) "Marcado durante gravação ativa" else "Salvo sem gravação de tela",
+                    recordingTimestampMillis = timestamp,
+                    linkedVideoUri = linkedUri
+                )
+                AudioDiagnostics.log("MEMORY", "Memória salva via overlay/ação rápida")
             }
         }
         return START_STICKY
@@ -170,14 +177,35 @@ class RecordingService : LifecycleService() {
     private fun startRecording(resultCode: Int, data: Intent) {
         if (RecordingState.isRecording.value) return
 
-        val metrics = WindowMetricsCalculator.getOrCreate().computeCurrentWindowMetrics(this)
-        val nativeWidth = metrics.bounds.width()
-        val nativeHeight = metrics.bounds.height()
-        screenDensity = resources.displayMetrics.densityDpi
+        // Use real physical display metrics safe for Service context!
+        val displayInfo = DisplayUtils.getRealDisplayInfo(this)
+        screenDensity = displayInfo.densityDpi
+        val (w, h) = DisplayUtils.computeRecordingDimensions(
+            resolution = currentSettings.resolution,
+            orientation = currentSettings.orientation,
+            nativeWidth = displayInfo.width,
+            nativeHeight = displayInfo.height
+        )
+        displayWidth = w
+        displayHeight = h
 
-        val dimensions = getDimensions(currentSettings.resolution, nativeWidth, nativeHeight)
-        displayWidth = dimensions.first
-        displayHeight = dimensions.second
+        val storageMode = StorageLocationMode.fromId(currentSettings.storageLocation)
+        val limitMode = LimitActionMode.fromId(currentSettings.limitActionMode)
+        if (limitMode == LimitActionMode.ROTATE_OLDEST && currentSettings.sizeLimitMb > 0) {
+            StorageLocationHelper.rotateOldRecordingsIfNeeded(this, currentSettings.sizeLimitMb, keepUri = null)
+        }
+
+        currentOutputTarget = StorageLocationHelper.createOutputVideo(
+            context = this,
+            preferredMode = storageMode,
+            sdCardTreeUri = currentSettings.sdCardTreeUri
+        )
+        val outputUri = currentOutputTarget?.uri
+        if (outputUri == null) {
+            AudioDiagnostics.log("ERROR", "Falha ao criar arquivo de saída")
+            stopRecording()
+            return
+        }
 
         mediaProjection = mediaProjectionManager.getMediaProjection(resultCode, data)
         mediaProjection?.registerCallback(object : MediaProjection.Callback() {
@@ -187,20 +215,14 @@ class RecordingService : LifecycleService() {
                     stopRecording()
                 }
             }
-        }, null)
-
-        videoUri = createVideoFile()
-        if (videoUri == null) {
-            stopRecording()
-            return
-        }
+        }, mainHandler)
 
         if (currentSettings.callGameModeEnabled) {
             registerCallGameMonitors()
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val fallbackDir = File(getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: filesDir, "RecBoltFallback")
+            val fallbackDir = StorageLocationHelper.getFallbackAudioDir(this, storageMode)
             recordingEngine = RecordingEngine(
                 scope = lifecycleScope,
                 contentResolver = contentResolver,
@@ -212,7 +234,7 @@ class RecordingService : LifecycleService() {
                 fallbackOutputDir = fallbackDir
             )
             try {
-                recordingEngine?.prepare(videoUri!!)
+                recordingEngine?.prepare(outputUri)
                 recordingEngine?.start()
             } catch (e: Exception) {
                 AudioDiagnostics.log("ERROR", "Falha ao iniciar RecordingEngine: ${e.message}")
@@ -222,7 +244,7 @@ class RecordingService : LifecycleService() {
             }
         } else {
             try {
-                setupLegacyMediaRecorder()
+                setupLegacyMediaRecorder(outputUri)
             } catch (e: Exception) {
                 AudioDiagnostics.log("ERROR", "Falha ao iniciar MediaRecorder legado: ${e.message}")
                 e.printStackTrace()
@@ -233,6 +255,7 @@ class RecordingService : LifecycleService() {
 
         RecordingState.onStart()
         startTimer()
+        updateNotification()
 
         if (currentSettings.isBubbleEnabled && (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this))) {
             floatingBubbleManager.show()
@@ -244,21 +267,19 @@ class RecordingService : LifecycleService() {
             "CALL_GAME",
             "Modo Call/Jogo ativo | mode=${RecBoltAccessibilityService.audioModeLabel(audioManager.mode)} | a11y=${AudioDiagnostics.state.value.accessibilityConnected}"
         )
-
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             val callback = object : AudioManager.AudioRecordingCallback() {
                 override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>) {
                     super.onRecordingConfigChanged(configs)
                     AudioDiagnostics.log(
                         "AUDIO_CFG",
-                        "RecordingConfigs ativos=${configs.size} | mode=${RecBoltAccessibilityService.audioModeLabel(audioManager.mode)}"
+                        "RecordingConfigs=${configs.size} | mode=${RecBoltAccessibilityService.audioModeLabel(audioManager.mode)}"
                     )
                 }
             }
             audioRecordingCallback = callback
-            audioManager.registerAudioRecordingCallback(callback, null)
+            audioManager.registerAudioRecordingCallback(callback, mainHandler)
         }
-
         @Suppress("DEPRECATION")
         audioManager.requestAudioFocus(
             audioFocusListener,
@@ -301,13 +322,13 @@ class RecordingService : LifecycleService() {
         try { mediaProjection?.stop() } catch (_: Exception) {}
         mediaProjection = null
 
-        videoUri?.let {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        currentOutputTarget?.let { target ->
+            if (target.isMediaStore && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val contentValues = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
-                try { contentResolver.update(it, contentValues, null, null) } catch (_: Exception) {}
+                try { contentResolver.update(target.uri, contentValues, null, null) } catch (_: Exception) {}
             }
         }
-        videoUri = null
+        currentOutputTarget = null
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) stopForeground(STOP_FOREGROUND_REMOVE)
         else @Suppress("DEPRECATION") stopForeground(true)
@@ -325,14 +346,15 @@ class RecordingService : LifecycleService() {
     }
 
     @Suppress("DEPRECATION")
-    private fun setupLegacyMediaRecorder() {
+    private fun setupLegacyMediaRecorder(outputUri: Uri) {
         legacyMediaRecorder = MediaRecorder().apply {
             if (currentSettings.audioSource == AudioCaptureDefaults.SOURCE_MICROPHONE) {
                 setAudioSource(MediaRecorder.AudioSource.MIC)
             }
             setVideoSource(MediaRecorder.VideoSource.SURFACE)
             setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            val pfd = contentResolver.openFileDescriptor(videoUri!!, "w")
+            val pfd = contentResolver.openFileDescriptor(outputUri, "rw")
+                ?: contentResolver.openFileDescriptor(outputUri, "w")
                 ?: throw IOException("Failed to get file descriptor for legacy recorder.")
             setOutputFile(pfd.fileDescriptor)
             setVideoEncoder(MediaRecorder.VideoEncoder.H264)
@@ -349,7 +371,7 @@ class RecordingService : LifecycleService() {
             displayWidth,
             displayHeight,
             screenDensity,
-            0,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             legacyMediaRecorder!!.surface,
             null,
             null
@@ -360,10 +382,47 @@ class RecordingService : LifecycleService() {
     private fun startTimer() {
         timerJob?.cancel()
         val startTime = System.currentTimeMillis() - RecordingState.recordingTimeMillis.value
+        val maxDurationMs = currentSettings.durationLimitMinutes.toLong() * 60_000L
+        val maxSizeBytes = currentSettings.sizeLimitMb.toLong() * 1024L * 1024L
+
         timerJob = lifecycleScope.launch {
-            while (true) {
+            while (RecordingState.isRecording.value) {
                 val elapsedTime = System.currentTimeMillis() - startTime
                 RecordingState.updateTime(elapsedTime)
+
+                if (maxDurationMs > 0 && elapsedTime >= maxDurationMs) {
+                    AudioDiagnostics.log(
+                        "LIMIT",
+                        "Limite de tempo (${currentSettings.durationLimitMinutes} min) atingido; encerrando e salvando."
+                    )
+                    stopRecording()
+                    break
+                }
+
+                val writtenBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    recordingEngine?.estimatedBytesWritten ?: 0L
+                } else 0L
+
+                if (maxSizeBytes > 0 && writtenBytes >= maxSizeBytes) {
+                    val limitMode = LimitActionMode.fromId(currentSettings.limitActionMode)
+                    if (limitMode == LimitActionMode.ROTATE_OLDEST) {
+                        StorageLocationHelper.rotateOldRecordingsIfNeeded(
+                            this@RecordingService,
+                            currentSettings.sizeLimitMb,
+                            keepUri = currentOutputTarget?.uri
+                        )
+                    }
+                    AudioDiagnostics.log(
+                        "LIMIT",
+                        "Limite de espaço (${currentSettings.sizeLimitMb} MB) atingido; encerrando e salvando."
+                    )
+                    stopRecording()
+                    break
+                }
+
+                if ((elapsedTime / 1000L) % 15L == 0L) {
+                    updateNotification()
+                }
                 delay(1000)
             }
         }
@@ -374,72 +433,43 @@ class RecordingService : LifecycleService() {
         timerJob = null
     }
 
-    private fun getDimensions(resolution: String, nativeWidth: Int, nativeHeight: Int): Pair<Int, Int> {
-        var (baseWidth, baseHeight) = when (resolution) {
-            "1080p" -> 1920 to 1080
-            "720p" -> 1280 to 720
-            "480p" -> 854 to 480
-            else -> nativeWidth to nativeHeight
-        }
-        when (currentSettings.orientation) {
-            "Auto" -> {
-                if (nativeHeight > nativeWidth) {
-                    if (baseWidth > baseHeight) {
-                        val temp = baseWidth; baseWidth = baseHeight; baseHeight = temp
-                    }
-                } else {
-                    if (baseHeight > baseWidth) {
-                        val temp = baseWidth; baseWidth = baseHeight; baseHeight = temp
-                    }
-                }
-            }
-            "Portrait" -> {
-                if (baseWidth > baseHeight) {
-                    val temp = baseWidth; baseWidth = baseHeight; baseHeight = temp
-                }
-            }
-            "Landscape" -> {
-                if (baseHeight > baseWidth) {
-                    val temp = baseWidth; baseWidth = baseHeight; baseHeight = temp
-                }
-            }
-        }
-        return (baseWidth / 2 * 2) to (baseHeight / 2 * 2)
-    }
-
     private fun createNotification(): Notification {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) createNotificationChannel()
         val notificationIntent = Intent(this, MainActivity::class.java)
         val pendingIntent = PendingIntent.getActivity(
-            this,
-            0,
-            notificationIntent,
+            this, 0, notificationIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val stopIntent = Intent(this, RecordingService::class.java).apply { action = Constants.ACTION_STOP_RECORDING }
         val stopPendingIntent = PendingIntent.getService(
-            this,
-            0,
-            stopIntent,
+            this, 0, stopIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val restartAudioIntent = Intent(this, RecordingService::class.java).apply { action = Constants.ACTION_RESTART_AUDIO }
         val restartAudioPendingIntent = PendingIntent.getService(
-            this,
-            3,
-            restartAudioIntent,
+            this, 3, restartAudioIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val memoryIntent = Intent(this, RecordingService::class.java).apply { action = Constants.ACTION_SAVE_MEMORY }
+        val memoryPendingIntent = PendingIntent.getService(
+            this, 4, memoryIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val storageLabel = currentOutputTarget?.storageLabel ?: "Interno"
+        val limitText = if (::currentSettings.isInitialized && currentSettings.durationLimitMinutes > 0) {
+            " • Limite ${currentSettings.durationLimitMinutes}m"
+        } else ""
         val snap = AudioDiagnostics.state.value
-        val contentText = "Rota: ${snap.activeMicSource.shortLabel} | ${AudioCaptureDefaults.channelLabel(snap.channelCount)} | ${snap.sampleRate}Hz"
+        val contentText = "$storageLabel$limitText • ${snap.activeMicSource.shortLabel} ${snap.sampleRate}Hz"
 
         return NotificationCompat.Builder(this, Constants.NOTIFICATION_CHANNEL_ID)
-            .setContentTitle("RecBolt gravando${if (currentSettings.callGameModeEnabled) " • Call/Jogo" else ""}")
+            .setContentTitle("RecBolt gravando${if (::currentSettings.isInitialized && currentSettings.callGameModeEnabled) " • Call/Jogo" else ""}")
             .setContentText(contentText)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
+            .addAction(R.drawable.ic_launcher_foreground, "MEMÓRIA", memoryPendingIntent)
             .addAction(R.drawable.ic_launcher_foreground, "REINICIAR ÁUDIO", restartAudioPendingIntent)
             .addAction(R.drawable.ic_launcher_foreground, "PARAR", stopPendingIntent)
             .build()
@@ -458,20 +488,6 @@ class RecordingService : LifecycleService() {
         )
         val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         manager.createNotificationChannel(channel)
-    }
-
-    private fun createVideoFile(): Uri? {
-        val timestamp = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(Date())
-        val fileName = "Record_$timestamp.mp4"
-        val contentValues = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
-            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/RecBolt")
-                put(MediaStore.Video.Media.IS_PENDING, 1)
-            }
-        }
-        return contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, contentValues)
     }
 
     override fun onDestroy() {

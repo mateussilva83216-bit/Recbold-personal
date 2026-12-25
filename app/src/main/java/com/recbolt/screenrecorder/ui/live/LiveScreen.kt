@@ -115,6 +115,19 @@ fun LiveScreen(onNavigateBack: () -> Unit) {
                         text = "A configuração de Live fica separada do RecordingEngine para não afetar a gravação local. As chaves são armazenadas localmente com criptografia Android Keystore (AES-GCM) e nunca vão para logs.",
                         style = MaterialTheme.typography.bodySmall
                     )
+                    OutlinedButton(
+                        onClick = {
+                            com.recbolt.screenrecorder.memories.LiveMemoryStore.addMemory(
+                                context = context,
+                                title = "Momento • ${selectedPlatform.displayName}",
+                                platform = selectedPlatform.displayName,
+                                note = "Salvo direto da aba Live (mesmo sem gravação de tela)."
+                            )
+                            savedNotice = "Memória da live salva na Galeria → Memórias!"
+                        }
+                    ) {
+                        Text("+ Salvar memória desta Live")
+                    }
                 }
             }
 

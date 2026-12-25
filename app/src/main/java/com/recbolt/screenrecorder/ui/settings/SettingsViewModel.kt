@@ -6,7 +6,10 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.recbolt.screenrecorder.BuildConfig
+import com.recbolt.screenrecorder.data.model.LimitActionMode
 import com.recbolt.screenrecorder.data.model.SettingsData
+import com.recbolt.screenrecorder.data.model.StorageLocationMode
+import com.recbolt.screenrecorder.data.model.VideoQualityProfile
 import com.recbolt.screenrecorder.data.repository.SettingsRepository
 import com.recbolt.screenrecorder.update.UpdateCheckResult
 import com.recbolt.screenrecorder.update.UpdateChecker
@@ -48,6 +51,12 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         _showHighFpsWarning.value = supportedRates.any { it > 60 }
     }
 
+    fun applyQualityProfile(profile: VideoQualityProfile) {
+        viewModelScope.launch {
+            settingsRepository.applyQualityProfile(profile, _isHevcSupported.value)
+        }
+    }
+
     fun updateResolution(resolution: String) {
         viewModelScope.launch { settingsRepository.updateResolution(resolution) }
     }
@@ -86,6 +95,26 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     fun updateBubbleOverallOpacity(opacity: Float) {
         viewModelScope.launch { settingsRepository.updateBubbleOverallOpacity(opacity) }
+    }
+
+    fun updateStorageLocation(mode: StorageLocationMode) {
+        viewModelScope.launch { settingsRepository.updateStorageLocation(mode) }
+    }
+
+    fun updateSdCardTreeUri(uriString: String) {
+        viewModelScope.launch { settingsRepository.updateSdCardTreeUri(uriString) }
+    }
+
+    fun updateDurationLimitMinutes(minutes: Int) {
+        viewModelScope.launch { settingsRepository.updateDurationLimitMinutes(minutes) }
+    }
+
+    fun updateSizeLimitMb(maxMb: Int) {
+        viewModelScope.launch { settingsRepository.updateSizeLimitMb(maxMb) }
+    }
+
+    fun updateLimitActionMode(mode: LimitActionMode) {
+        viewModelScope.launch { settingsRepository.updateLimitActionMode(mode) }
     }
 
     fun updateCallGameModeEnabled(enabled: Boolean) {

@@ -188,6 +188,10 @@ fun FloatingBubbleV2(
                         text = if (telemetry.sampleRate == 48000) "48k" else "44.1k",
                         onClick = { onAction(BubbleAction.TOGGLE_SAMPLE_RATE); onUserInteraction() }
                     )
+                    OverlayChip(
+                        text = "Mem+",
+                        onClick = { onAction(BubbleAction.SAVE_MEMORY); onUserInteraction() }
+                    )
                     Text(
                         text = "U:${telemetry.underrunCount} O:${telemetry.overrunCount}",
                         fontSize = 10.sp,

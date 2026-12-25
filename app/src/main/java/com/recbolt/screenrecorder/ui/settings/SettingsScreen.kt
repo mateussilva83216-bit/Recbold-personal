@@ -22,8 +22,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.SdCard
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -65,15 +67,20 @@ import com.recbolt.screenrecorder.audio.AudioCaptureDefaults
 import com.recbolt.screenrecorder.audio.AudioDiagnostics
 import com.recbolt.screenrecorder.audio.AudioSpeedPreset
 import com.recbolt.screenrecorder.audio.MicAudioSourceOption
+import com.recbolt.screenrecorder.data.model.LimitActionMode
+import com.recbolt.screenrecorder.data.model.RecordingDurationLimit
+import com.recbolt.screenrecorder.data.model.RecordingSizeLimit
 import com.recbolt.screenrecorder.data.model.SettingsData
+import com.recbolt.screenrecorder.data.model.StorageLocationMode
+import com.recbolt.screenrecorder.data.model.VideoQualityProfile
 import com.recbolt.screenrecorder.service.RecBoltAccessibilityService
+import com.recbolt.screenrecorder.storage.StorageLocationHelper
+import com.recbolt.screenrecorder.ui.theme.DarkVioletCard
+import com.recbolt.screenrecorder.ui.theme.SoftLavender
 import com.recbolt.screenrecorder.update.UpdateCheckResult
+import com.recbolt.screenrecorder.util.DisplayUtils
 import kotlin.math.roundToInt
 
-/**
- * Settings screen (fixed upstream file swap where RecordingService.kt and SettingsScreen.kt
- * had swapped contents).
- */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
@@ -89,6 +96,8 @@ fun SettingsScreen(
     val updateState by settingsViewModel.updateState.collectAsState()
     val telemetry by AudioDiagnostics.state.collectAsState()
     val context = LocalContext.current
+
+    val realDisplay = remember(context) { DisplayUtils.getRealDisplayInfo(context) }
 
     var endpointInput by remember { mutableStateOf(settings.updateEndpointUrl) }
     LaunchedEffect(settings.updateEndpointUrl) {
@@ -109,10 +118,32 @@ fun SettingsScreen(
         }
     }
 
+    val sdFolderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            runCatching {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                context.contentResolver.takePersistableUriPermission(treeUri, flags)
+            }
+            settingsViewModel.updateSdCardTreeUri(treeUri.toString())
+            settingsViewModel.updateStorageLocation(StorageLocationMode.SD_CARD)
+        }
+    }
+
+    val activeProfile = VideoQualityProfile.fromId(settings.qualityProfileId)
+    val isHevcActive = settings.videoCodec.contains("H.265", ignoreCase = true) ||
+        settings.videoCodec.contains("HEVC", ignoreCase = true)
+    val mbPerHour = VideoQualityProfile.estimateMbPerHour(settings.bitrate, isHevc = isHevcActive)
+    val storageMode = StorageLocationMode.fromId(settings.storageLocation)
+    val durationLimit = RecordingDurationLimit.fromMinutes(settings.durationLimitMinutes)
+    val sizeLimit = RecordingSizeLimit.fromMb(settings.sizeLimitMb)
+    val limitAction = LimitActionMode.fromId(settings.limitActionMode)
+
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Configurações") },
+                title = { Text("Ajustes") },
                 navigationIcon = {
                     IconButton(onClick = onNavigateBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Voltar")
@@ -122,12 +153,160 @@ fun SettingsScreen(
         }
     ) { paddingValues ->
         LazyColumn(modifier = Modifier.padding(paddingValues).fillMaxSize()) {
+            // === PERFIS DE QUALIDADE / BATERIA (INCLUI NATIVA!) ===
+            item {
+                SettingsGroup(title = "Qualidade & Economia (Bateria + Memória)") {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            VideoQualityProfile.entries.forEach { profile ->
+                                FilterChip(
+                                    selected = activeProfile == profile,
+                                    onClick = { settingsViewModel.applyQualityProfile(profile) },
+                                    label = { Text(profile.label) }
+                                )
+                            }
+                        }
+
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = DarkVioletCard),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "${activeProfile.label} • ${activeProfile.badge}",
+                                    fontWeight = FontWeight.Bold,
+                                    color = SoftLavender
+                                )
+                                Text(
+                                    text = activeProfile.description,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = "Tela nativa detectada: ${realDisplay.width}x${realDisplay.height} • Estimativa atual: ${VideoQualityProfile.formatGbPerHour(mbPerHour)}",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+                }
+                HorizontalDivider()
+            }
+
+            // === ARMAZENAMENTO (CARTÃO SD) & LIMITE DE 1 HORA ===
+            item {
+                SettingsGroup(title = "Armazenamento (Cartão SD) & Limite de Memória") {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            StorageLocationMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = storageMode == mode,
+                                    onClick = { settingsViewModel.updateStorageLocation(mode) },
+                                    label = { Text(mode.label) }
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = StorageLocationHelper.getFreeSpaceLabel(context, storageMode, settings.sdCardTreeUri),
+                            fontSize = 12.sp,
+                            color = SoftLavender
+                        )
+
+                        if (storageMode == StorageLocationMode.SD_CARD) {
+                            val hasSd = StorageLocationHelper.hasRemovableSdCard(context)
+                            Text(
+                                text = if (hasSd) {
+                                    "Cartão SD detectado. Selecione uma pasta nele para gravar (com fallback automático para o interno se o cartão sair)."
+                                } else {
+                                    "Nenhum cartão SD removível detectado agora. Você ainda pode escolher uma pasta via SAF; se falhar, o app salva no interno."
+                                },
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            OutlinedButton(
+                                onClick = { sdFolderPickerLauncher.launch(null) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.Default.SdCard, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    if (settings.sdCardTreeUri.isBlank()) "Selecionar pasta no Cartão SD"
+                                    else "Trocar pasta do Cartão SD"
+                                )
+                            }
+                        }
+
+                        Text("Limite de duração da gravação", fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            RecordingDurationLimit.entries.forEach { limit ->
+                                FilterChip(
+                                    selected = durationLimit == limit,
+                                    onClick = { settingsViewModel.updateDurationLimitMinutes(limit.minutes) },
+                                    label = { Text(limit.shortLabel) }
+                                )
+                            }
+                        }
+
+                        Text("Limite de espaço / memória", fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            RecordingSizeLimit.entries.forEach { limit ->
+                                FilterChip(
+                                    selected = sizeLimit == limit,
+                                    onClick = { settingsViewModel.updateSizeLimitMb(limit.maxMb) },
+                                    label = { Text(limit.shortLabel) }
+                                )
+                            }
+                        }
+
+                        DropdownSetting(
+                            title = "Ao atingir o limite",
+                            currentValue = limitAction.label,
+                            options = LimitActionMode.entries.map { it.label },
+                            onValueChange = { label ->
+                                val chosen = LimitActionMode.entries.firstOrNull { it.label == label }
+                                    ?: LimitActionMode.STOP_AND_SAVE
+                                settingsViewModel.updateLimitActionMode(chosen)
+                            },
+                            subtitle = limitAction.description
+                        )
+                    }
+                }
+                HorizontalDivider()
+            }
+
             // === MODO CALL / JOGO & ACESSIBILIDADE ===
             item {
                 SettingsGroup(title = "Modo Call / Jogo & Acessibilidade (Teste)") {
                     SwitchSetting(
                         title = "Modo Call / Jogo",
-                        subtitle = "Mantém monitoramento de foco de áudio e registra eventos quando o jogo/mod abre rota de voz (ex.: Brasil Roleplay).",
+                        subtitle = "Mantém monitoramento de foco de áudio e registra eventos quando o jogo/mod abre rota de voz.",
                         checked = settings.callGameModeEnabled,
                         onCheckedChange = { settingsViewModel.updateCallGameModeEnabled(it) }
                     )
@@ -140,7 +319,7 @@ fun SettingsScreen(
                     ) {
                         Text(
                             text = if (isA11yEnabled) {
-                                "AccessibilityService: ATIVO (monitorando trocas de app/modo de áudio)"
+                                "AccessibilityService: ATIVO"
                             } else {
                                 "AccessibilityService: INATIVO (opcional para logs de janela/foco)"
                             },
@@ -149,17 +328,14 @@ fun SettingsScreen(
                             color = if (isA11yEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         OutlinedButton(
-                            onClick = {
-                                val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                                context.startActivity(intent)
-                            }
+                            onClick = { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
                         ) {
                             Text("Abrir configurações de Acessibilidade")
                         }
 
                         if (telemetry.logs.isNotEmpty()) {
                             Card(
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                                colors = CardDefaults.cardColors(containerColor = DarkVioletCard),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -196,14 +372,7 @@ fun SettingsScreen(
                                 }
                             }
                         },
-                        onValueChange = { settingsViewModel.updateAudioSource(it) },
-                        subtitle = when (settings.audioSource) {
-                            AudioCaptureDefaults.SOURCE_DUAL_ISOLATED ->
-                                "Abre Mic e Áudio Interno em streams separados e salva faixas WAV isoladas quando o driver permitir."
-                            AudioCaptureDefaults.SOURCE_INTERNAL ->
-                                "Captura áudio de outros apps (Android 10+). Alguns jogos/chamadas bloqueiam via flag."
-                            else -> null
-                        }
+                        onValueChange = { settingsViewModel.updateAudioSource(it) }
                     )
 
                     val activeMicOption = MicAudioSourceOption.fromId(settings.micAudioSource)
@@ -215,8 +384,7 @@ fun SettingsScreen(
                             val selected = MicAudioSourceOption.entries.firstOrNull { it.label == label }
                                 ?: MicAudioSourceOption.MIC
                             settingsViewModel.updateMicAudioSource(selected.id)
-                        },
-                        subtitle = "Também alternável em 1 toque na bolha/overlay durante a gravação."
+                        }
                     )
 
                     DropdownSetting(
@@ -233,27 +401,24 @@ fun SettingsScreen(
                         currentValue = "${settings.audioSampleRate} Hz",
                         options = listOf("44100 Hz", "48000 Hz"),
                         onValueChange = { rateStr ->
-                            val rate = if (rateStr.startsWith("48000")) 48000 else 44100
-                            settingsViewModel.updateAudioSampleRate(rate)
-                        },
-                        subtitle = "Se o driver rejeitar a taxa/canal selecionado, o app faz fallback automático e registra no log."
+                            settingsViewModel.updateAudioSampleRate(if (rateStr.startsWith("48000")) 48000 else 44100)
+                        }
                     )
 
                     SwitchSetting(
                         title = "Isolar faixa interna (WAV separado)",
-                        subtitle = "Quando em modo Dual, grava uma cópia WAV só do áudio interno para evitar contaminação por glitch no mic/mod.",
+                        subtitle = "No modo Dual, salva uma cópia WAV só do áudio interno.",
                         checked = settings.separateAudioTracks,
                         onCheckedChange = { settingsViewModel.updateSeparateAudioTracks(it) }
                     )
 
                     SwitchSetting(
                         title = "Manter faixa bruta WAV de fallback",
-                        subtitle = "Salva o PCM original sem alteração caso haja efeito robô ou clock drift após compensação.",
+                        subtitle = "Preserva o PCM original caso haja efeito robô ou clock drift.",
                         checked = settings.keepRawAudioFallback,
                         onCheckedChange = { settingsViewModel.updateKeepRawAudioFallback(it) }
                     )
 
-                    // 7 presets de velocidade/ritmo
                     val currentPreset = AudioSpeedPreset.fromFactor(settings.audioSpeedPreset)
                     Column(
                         modifier = Modifier
@@ -261,13 +426,9 @@ fun SettingsScreen(
                             .padding(horizontal = 16.dp, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        Text("Velocidade / Ritmo do áudio (7 presets): ${currentPreset.label}", fontWeight = FontWeight.Medium)
                         Text(
-                            text = "Velocidade / Ritmo do áudio (7 presets): ${currentPreset.label}",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Text(
-                            text = "Modo: Reamostragem PCM no fluxo antes do muxing AAC (tempo real no encoder). A faixa bruta WAV é mantida como fallback quando ativada.",
+                            text = "Reamostragem PCM em tempo real no fluxo antes do muxing AAC. Faixa bruta WAV salva como fallback.",
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -285,23 +446,18 @@ fun SettingsScreen(
                                 )
                             }
                         }
-                        Text(
-                            text = currentPreset.hint,
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.primary
-                        )
                     }
                 }
                 HorizontalDivider()
             }
 
-            // === CONTROLS ===
+            // === OVERLAY ===
             item {
                 SettingsGroup(title = "Controles e Overlay") {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                         SwitchSetting(
                             title = "Bolha Flutuante de Controle",
-                            subtitle = "Inclui Reiniciar Áudio, troca de rota, Mono/Estéreo, 44.1/48kHz e contador de underrun/overrun.",
+                            subtitle = "Reiniciar Áudio, rota, Mono/Estéreo, 44.1/48kHz, Mem+ e contadores.",
                             checked = settings.isBubbleEnabled,
                             onCheckedChange = { isEnabled ->
                                 if (isEnabled) {
@@ -342,9 +498,9 @@ fun SettingsScreen(
                 HorizontalDivider()
             }
 
-            // === VIDEO SETTINGS ===
+            // === VÍDEO MANUAL ===
             item {
-                SettingsGroup(title = "Vídeo") {
+                SettingsGroup(title = "Vídeo (Ajuste Manual)") {
                     DropdownSetting(
                         title = "Codec de Vídeo",
                         currentValue = settings.videoCodec,
@@ -357,7 +513,7 @@ fun SettingsScreen(
                     )
                     DropdownSetting(
                         title = "Resolução",
-                        currentValue = settings.resolution.let { if (it == "native") "Nativa do aparelho" else it },
+                        currentValue = settings.resolution.let { if (it == "native") "Nativa do aparelho (${realDisplay.width}x${realDisplay.height})" else it },
                         options = listOf("Nativa do aparelho", "1080p", "720p", "480p"),
                         onValueChange = { selectedValue ->
                             val valueToStore = if (selectedValue == "Nativa do aparelho") "native" else selectedValue
@@ -373,32 +529,30 @@ fun SettingsScreen(
                     DropdownSetting(
                         title = "Taxa de quadros (FPS)",
                         currentValue = "${settings.frameRate} fps",
-                        options = remember(supportedFrameRates) {
-                            supportedFrameRates.map { "$it fps" }
-                        },
+                        options = remember(supportedFrameRates) { supportedFrameRates.map { "$it fps" } },
                         onValueChange = { fpsString ->
-                            val fps = fpsString.removeSuffix(" fps").toInt()
-                            settingsViewModel.updateFrameRate(fps)
+                            settingsViewModel.updateFrameRate(fpsString.removeSuffix(" fps").toInt())
                         },
                         subtitle = if (showHighFpsWarning && settings.frameRate > 60) {
-                            "Taxas acima de 60 fps dependem do desempenho do aparelho."
+                            "Acima de 60 fps usa mais bateria e espaço."
                         } else null
                     )
                     DropdownSetting(
                         title = "Bitrate",
-                        currentValue = "${settings.bitrate / 1_000_000} Mbps",
+                        currentValue = String.format(java.util.Locale.US, "%.1f Mbps", settings.bitrate / 1_000_000f),
                         options = listOf(
                             "24 Mbps (Ultra)",
                             "16 Mbps (Very High)",
                             "12 Mbps (Very High)",
-                            "10 Mbps (High)",
                             "8 Mbps (High)",
-                            "5 Mbps (Medium)",
-                            "2 Mbps (Low)"
+                            "6 Mbps (Nativa leve)",
+                            "5 Mbps (Bonito & Leve)",
+                            "3.5 Mbps (Equilibrado)",
+                            "2 Mbps (Ultra Leve)"
                         ),
                         onValueChange = { bitrateString ->
-                            val bitrate = bitrateString.split(" ")[0].toInt() * 1_000_000
-                            settingsViewModel.updateBitrate(bitrate)
+                            val mbps = bitrateString.split(" ")[0].toFloatOrNull() ?: 3.5f
+                            settingsViewModel.updateBitrate((mbps * 1_000_000f).roundToInt())
                         }
                     )
                 }
@@ -419,12 +573,6 @@ fun SettingsScreen(
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold
                         )
-                        Text(
-                            text = "Build voltada para uso próprio (sem foco em Play Store), jogos com chamada/rádio e diagnóstico de áudio.",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-
                         OutlinedTextField(
                             value = endpointInput,
                             onValueChange = { endpointInput = it },
@@ -432,7 +580,6 @@ fun SettingsScreen(
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
-
                         Button(
                             onClick = { settingsViewModel.checkForUpdates(endpointInput) },
                             enabled = updateState !is UpdateCheckResult.Checking,
@@ -455,16 +602,12 @@ fun SettingsScreen(
 
                         when (val result = updateState) {
                             is UpdateCheckResult.Idle -> Unit
-                            is UpdateCheckResult.Checking -> {
-                                Text("Consultando servidor de releases...", fontSize = 12.sp)
-                            }
-                            is UpdateCheckResult.UpToDate -> {
-                                Text(
-                                    text = "Você já está atualizado (local: ${result.currentVersion}, remoto: ${result.remoteVersion}).",
-                                    fontSize = 13.sp,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                            }
+                            is UpdateCheckResult.Checking -> Text("Consultando servidor...", fontSize = 12.sp)
+                            is UpdateCheckResult.UpToDate -> Text(
+                                text = "Atualizado (local: ${result.currentVersion}, remoto: ${result.remoteVersion}).",
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
                             is UpdateCheckResult.UpdateAvailable -> {
                                 Card(
                                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
@@ -474,32 +617,21 @@ fun SettingsScreen(
                                         modifier = Modifier.padding(12.dp),
                                         verticalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        Text(
-                                            text = "Nova versão disponível: ${result.latestVersion}",
-                                            fontWeight = FontWeight.Bold
-                                        )
+                                        Text("Nova versão disponível: ${result.latestVersion}", fontWeight = FontWeight.Bold)
                                         Text(result.releaseNotes, fontSize = 12.sp)
-                                        OutlinedButton(
-                                            onClick = {
-                                                runCatching {
-                                                    context.startActivity(
-                                                        Intent(Intent.ACTION_VIEW, Uri.parse(result.downloadUrl))
-                                                    )
-                                                }
+                                        OutlinedButton(onClick = {
+                                            runCatching {
+                                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(result.downloadUrl)))
                                             }
-                                        ) {
-                                            Text("Abrir release / download")
-                                        }
+                                        }) { Text("Abrir release / download") }
                                     }
                                 }
                             }
-                            is UpdateCheckResult.Error -> {
-                                Text(
-                                    text = result.message,
-                                    fontSize = 13.sp,
-                                    color = MaterialTheme.colorScheme.error
-                                )
-                            }
+                            is UpdateCheckResult.Error -> Text(
+                                text = result.message,
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.error
+                            )
                         }
                     }
                     Spacer(Modifier.height(24.dp))
@@ -548,10 +680,7 @@ fun DropdownSetting(
                 modifier = Modifier.padding(top = 4.dp)
             )
         }
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false }
-        ) {
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             options.forEach { option ->
                 DropdownMenuItem(
                     text = { Text(option) },
@@ -589,10 +718,7 @@ fun SwitchSetting(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.weight(1f)
             )
-            Switch(
-                checked = checked,
-                onCheckedChange = onCheckedChange
-            )
+            Switch(checked = checked, onCheckedChange = onCheckedChange)
         }
     }
 }
@@ -609,12 +735,7 @@ fun SliderSetting(
             .padding(horizontal = 16.dp, vertical = 8.dp)
     ) {
         Row {
-            Text(
-                text = title,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier.weight(1f)
-            )
+            Text(title, fontSize = 16.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
             Text(
                 text = "${(value * 100).roundToInt()}%",
                 fontSize = 16.sp,
@@ -622,11 +743,6 @@ fun SliderSetting(
                 fontWeight = FontWeight.Medium
             )
         }
-        Slider(
-            value = value,
-            onValueChange = onValueChange,
-            valueRange = 0.2f..1.0f,
-            steps = 7
-        )
+        Slider(value = value, onValueChange = onValueChange, valueRange = 0.2f..1.0f, steps = 7)
     }
 }

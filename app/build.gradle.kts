@@ -12,8 +12,8 @@ android {
         applicationId = "com.recbolt.screenrecorder"
         minSdk = 21
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.0.0.01"
+        versionCode = 3
+        versionName = "0.0.0.02"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

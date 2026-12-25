@@ -12,7 +12,12 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.recbolt.screenrecorder.audio.AudioCaptureDefaults
 import com.recbolt.screenrecorder.audio.AudioSpeedPreset
 import com.recbolt.screenrecorder.audio.MicAudioSourceOption
+import com.recbolt.screenrecorder.data.model.LimitActionMode
+import com.recbolt.screenrecorder.data.model.RecordingDurationLimit
+import com.recbolt.screenrecorder.data.model.RecordingSizeLimit
 import com.recbolt.screenrecorder.data.model.SettingsData
+import com.recbolt.screenrecorder.data.model.StorageLocationMode
+import com.recbolt.screenrecorder.data.model.VideoQualityProfile
 import com.recbolt.screenrecorder.util.Constants
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -24,6 +29,7 @@ class SettingsRepository(context: Context) {
     private val dataStore = context.dataStore
 
     private object PreferencesKeys {
+        val QUALITY_PROFILE_ID = stringPreferencesKey("quality_profile_id")
         val RESOLUTION = stringPreferencesKey("resolution")
         val FRAME_RATE = intPreferencesKey("frame_rate")
         val BITRATE = intPreferencesKey("bitrate")
@@ -34,6 +40,12 @@ class SettingsRepository(context: Context) {
         val BUBBLE_BACKGROUND_OPACITY = floatPreferencesKey("bubble_background_opacity")
         val BUBBLE_OVERALL_OPACITY = floatPreferencesKey("bubble_overall_opacity")
         val AUDIO_SOURCE = stringPreferencesKey("audio_source")
+
+        val STORAGE_LOCATION = stringPreferencesKey("storage_location")
+        val SD_CARD_TREE_URI = stringPreferencesKey("sd_card_tree_uri")
+        val DURATION_LIMIT_MINUTES = intPreferencesKey("duration_limit_minutes")
+        val SIZE_LIMIT_MB = intPreferencesKey("size_limit_mb")
+        val LIMIT_ACTION_MODE = stringPreferencesKey("limit_action_mode")
 
         val CALL_GAME_MODE_ENABLED = booleanPreferencesKey("call_game_mode_enabled")
         val MIC_AUDIO_SOURCE = stringPreferencesKey("mic_audio_source")
@@ -47,9 +59,10 @@ class SettingsRepository(context: Context) {
 
     val settingsFlow: Flow<SettingsData> = dataStore.data.map { preferences ->
         SettingsData(
-            resolution = preferences[PreferencesKeys.RESOLUTION] ?: "native",
-            frameRate = preferences[PreferencesKeys.FRAME_RATE] ?: 30,
-            bitrate = preferences[PreferencesKeys.BITRATE] ?: 8_000_000,
+            qualityProfileId = preferences[PreferencesKeys.QUALITY_PROFILE_ID] ?: VideoQualityProfile.BALANCED_ECO.id,
+            resolution = preferences[PreferencesKeys.RESOLUTION] ?: VideoQualityProfile.BALANCED_ECO.resolution,
+            frameRate = preferences[PreferencesKeys.FRAME_RATE] ?: VideoQualityProfile.BALANCED_ECO.frameRate,
+            bitrate = preferences[PreferencesKeys.BITRATE] ?: VideoQualityProfile.BALANCED_ECO.bitrate,
             isBubbleEnabled = preferences[PreferencesKeys.BUBBLE_ENABLED] ?: true,
             orientation = preferences[PreferencesKeys.ORIENTATION] ?: "Auto",
             videoCodec = preferences[PreferencesKeys.VIDEO_CODEC] ?: "H.264 (Default)",
@@ -57,6 +70,11 @@ class SettingsRepository(context: Context) {
             bubbleBackgroundOpacity = preferences[PreferencesKeys.BUBBLE_BACKGROUND_OPACITY] ?: 0.9f,
             bubbleOverallOpacity = preferences[PreferencesKeys.BUBBLE_OVERALL_OPACITY] ?: 1.0f,
             audioSource = preferences[PreferencesKeys.AUDIO_SOURCE] ?: AudioCaptureDefaults.SOURCE_MICROPHONE,
+            storageLocation = preferences[PreferencesKeys.STORAGE_LOCATION] ?: StorageLocationMode.INTERNAL.id,
+            sdCardTreeUri = preferences[PreferencesKeys.SD_CARD_TREE_URI] ?: "",
+            durationLimitMinutes = preferences[PreferencesKeys.DURATION_LIMIT_MINUTES] ?: RecordingDurationLimit.HOUR_1.minutes,
+            sizeLimitMb = preferences[PreferencesKeys.SIZE_LIMIT_MB] ?: RecordingSizeLimit.GB_2.maxMb,
+            limitActionMode = preferences[PreferencesKeys.LIMIT_ACTION_MODE] ?: LimitActionMode.STOP_AND_SAVE.id,
             callGameModeEnabled = preferences[PreferencesKeys.CALL_GAME_MODE_ENABLED] ?: true,
             micAudioSource = preferences[PreferencesKeys.MIC_AUDIO_SOURCE] ?: MicAudioSourceOption.MIC.id,
             audioChannelCount = preferences[PreferencesKeys.AUDIO_CHANNEL_COUNT] ?: 1,
@@ -68,16 +86,42 @@ class SettingsRepository(context: Context) {
         )
     }
 
+    suspend fun applyQualityProfile(profile: VideoQualityProfile, hevcSupported: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[PreferencesKeys.QUALITY_PROFILE_ID] = profile.id
+            if (profile != VideoQualityProfile.CUSTOM) {
+                prefs[PreferencesKeys.RESOLUTION] = profile.resolution
+                prefs[PreferencesKeys.FRAME_RATE] = profile.frameRate
+                prefs[PreferencesKeys.BITRATE] = profile.bitrate
+                prefs[PreferencesKeys.VIDEO_CODEC] =
+                    if (profile.preferHevc && hevcSupported) "H.265 (HEVC)" else "H.264 (Default)"
+            }
+        }
+    }
+
     suspend fun updateResolution(resolution: String) {
-        dataStore.edit { it[PreferencesKeys.RESOLUTION] = resolution }
+        dataStore.edit {
+            it[PreferencesKeys.RESOLUTION] = resolution
+            if (resolution == "native") {
+                it[PreferencesKeys.QUALITY_PROFILE_ID] = VideoQualityProfile.NATIVE_DEVICE.id
+            } else {
+                it[PreferencesKeys.QUALITY_PROFILE_ID] = VideoQualityProfile.CUSTOM.id
+            }
+        }
     }
 
     suspend fun updateFrameRate(frameRate: Int) {
-        dataStore.edit { it[PreferencesKeys.FRAME_RATE] = frameRate }
+        dataStore.edit {
+            it[PreferencesKeys.FRAME_RATE] = frameRate
+            it[PreferencesKeys.QUALITY_PROFILE_ID] = VideoQualityProfile.CUSTOM.id
+        }
     }
 
     suspend fun updateBitrate(bitrate: Int) {
-        dataStore.edit { it[PreferencesKeys.BITRATE] = bitrate }
+        dataStore.edit {
+            it[PreferencesKeys.BITRATE] = bitrate
+            it[PreferencesKeys.QUALITY_PROFILE_ID] = VideoQualityProfile.CUSTOM.id
+        }
     }
 
     suspend fun updateBubbleEnabled(isEnabled: Boolean) {
@@ -106,6 +150,26 @@ class SettingsRepository(context: Context) {
 
     suspend fun updateAudioSource(source: String) {
         dataStore.edit { it[PreferencesKeys.AUDIO_SOURCE] = source }
+    }
+
+    suspend fun updateStorageLocation(mode: StorageLocationMode) {
+        dataStore.edit { it[PreferencesKeys.STORAGE_LOCATION] = mode.id }
+    }
+
+    suspend fun updateSdCardTreeUri(uriString: String) {
+        dataStore.edit { it[PreferencesKeys.SD_CARD_TREE_URI] = uriString }
+    }
+
+    suspend fun updateDurationLimitMinutes(minutes: Int) {
+        dataStore.edit { it[PreferencesKeys.DURATION_LIMIT_MINUTES] = minutes }
+    }
+
+    suspend fun updateSizeLimitMb(maxMb: Int) {
+        dataStore.edit { it[PreferencesKeys.SIZE_LIMIT_MB] = maxMb }
+    }
+
+    suspend fun updateLimitActionMode(mode: LimitActionMode) {
+        dataStore.edit { it[PreferencesKeys.LIMIT_ACTION_MODE] = mode.id }
     }
 
     suspend fun updateCallGameModeEnabled(enabled: Boolean) {
